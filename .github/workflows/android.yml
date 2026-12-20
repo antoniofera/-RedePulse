@@ -1,0 +1,91 @@
+name: Compilar RedePulse Android
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Baixar arquivos do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configurar Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Preparar Android SDK 35
+        shell: bash
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER" || { echo 'sdkmanager não encontrado'; exit 1; }
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --install 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Extrair e validar projeto Android
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os, pathlib, sys, zipfile
+          archive = pathlib.Path('RedePulse-Android.zip')
+          dest = pathlib.Path(os.environ['RUNNER_TEMP']) / 'redepulse-project'
+          if not archive.is_file():
+              sys.exit('Envie RedePulse-Android.zip na raiz do repositório.')
+          with zipfile.ZipFile(archive) as z:
+              for info in z.infolist():
+                  p = pathlib.PurePosixPath(info.filename.replace('\\', '/'))
+                  mode = info.external_attr >> 16
+                  if p.is_absolute() or '..' in p.parts or (mode & 0o170000) == 0o120000:
+                      sys.exit(f'Caminho inseguro no ZIP: {info.filename}')
+              z.extractall(dest)
+          candidates = [p.parent for p in dest.rglob('settings.gradle*')
+                        if (p.parent / 'app/src/main/AndroidManifest.xml').is_file()
+                        and ((p.parent / 'app/build.gradle.kts').is_file()
+                             or (p.parent / 'app/build.gradle').is_file())]
+          if len(candidates) != 1:
+              sys.exit(f'Esperado um único projeto Android no ZIP; encontrados: {len(candidates)}')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as out:
+              out.write(f'PROJECT_DIR={candidates[0]}\n')
+          print('Projeto:', candidates[0])
+          PY
+
+      - name: Rodar testes unitários e compilar APK
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
+          test -f app/build/outputs/apk/debug/app-debug.apk
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/dist/RedePulse-debug.apk"
+
+      - name: Disponibilizar APK para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedePulse-debug-apk
+          path: dist/RedePulse-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Disponibilizar relatórios de testes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedePulse-relatorios
+          path: ${{ env.PROJECT_DIR }}/app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 14
